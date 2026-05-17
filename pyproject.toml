@@ -14,6 +14,15 @@ dependencies = [
     "python-dotenv>=1.1.0",
 ]
 
+[project.optional-dependencies]
+# Only needed for app-only certificate auth (MICROSOFT_MCP_AUTH_MODE=app);
+# device-code installs don't pull these. Install with: uv pip install -e ".[app]"
+app = [
+    "azure-identity>=1.19.0",
+    "azure-keyvault-secrets>=4.9.0",
+    "cryptography>=44.0.0",
+]
+
 [project.scripts]
 microsoft-mcp = "microsoft_mcp.server:main"
 

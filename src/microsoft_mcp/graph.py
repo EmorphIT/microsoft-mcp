@@ -1,9 +1,22 @@
 import httpx
 import time
 from typing import Any, Iterator
-from .auth import get_token
+from .auth import get_token, app_mailbox
 
 BASE_URL = "https://graph.microsoft.com/v1.0"
+
+
+def _resolve(path: str) -> str:
+    """In app-only mode, rewrite '/me' -> '/users/{mailbox}'.
+
+    Application-permission tokens have no signed-in-user context, so the
+    '/me' alias 404s. In device mode app_mailbox() is None and the path is
+    returned unchanged (device-code behavior is untouched).
+    """
+    mb = app_mailbox()
+    if mb and (path == "/me" or path.startswith("/me/")):
+        return f"/users/{mb}{path[3:]}"
+    return path
 # 15 x 320 KiB = 4,915,200 bytes
 UPLOAD_CHUNK_SIZE = 15 * 320 * 1024
 
@@ -46,7 +59,7 @@ def request(
         try:
             response = _client.request(
                 method=method,
-                url=f"{BASE_URL}{path}",
+                url=f"{BASE_URL}{_resolve(path)}",
                 headers=headers,
                 params=params,
                 json=json,
@@ -122,7 +135,7 @@ def download_raw(
     retry_count = 0
     while retry_count <= max_retries:
         try:
-            response = _client.get(f"{BASE_URL}{path}", headers=headers)
+            response = _client.get(f"{BASE_URL}{_resolve(path)}", headers=headers)
 
             if response.status_code == 429:
                 retry_after = int(response.headers.get("Retry-After", "5"))
