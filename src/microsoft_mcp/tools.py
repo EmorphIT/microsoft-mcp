@@ -1,11 +1,38 @@
 import base64
 import datetime as dt
 import pathlib as pl
+import re
 from typing import Any
 from fastmcp import FastMCP
 from . import graph, auth
 
 mcp = FastMCP("microsoft-mcp")
+
+# Reply cc guardrails (see decision: format + cap, no domain allowlist; bcc deferred).
+_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+_MAX_CC_RECIPIENTS = 5
+
+
+def _build_cc_recipients(cc: str | list[str]) -> list[dict[str, Any]]:
+    """Validate and shape cc addresses for a Graph message payload.
+
+    Enforces basic email format and a recipient cap to limit blast radius
+    when an AI caller supplies cc on a reply thread. Does NOT restrict
+    domains. bcc is intentionally unsupported until the moderation gate is
+    verified to surface bcc recipients.
+    """
+    cc_list = [cc] if isinstance(cc, str) else list(cc)
+    cc_list = [addr.strip() for addr in cc_list if addr and addr.strip()]
+    if not cc_list:
+        return []
+    if len(cc_list) > _MAX_CC_RECIPIENTS:
+        raise ValueError(
+            f"Too many cc recipients ({len(cc_list)}); max is {_MAX_CC_RECIPIENTS}"
+        )
+    for addr in cc_list:
+        if not _EMAIL_RE.match(addr):
+            raise ValueError(f"Invalid cc email address: {addr!r}")
+    return [{"emailAddress": {"address": addr}} for addr in cc_list]
 
 FOLDERS = {
     k.casefold(): v
@@ -209,6 +236,17 @@ def get_email(
     return result
 
 
+def _email_body(body: str, body_type: str) -> dict[str, str]:
+    """Build a Graph message body dict.
+
+    body_type: "html" (default) renders the content as HTML — pass HTML
+    markup, or use "<br>" for line breaks. Use "text" to send plain text
+    with literal line breaks preserved.
+    """
+    content_type = "HTML" if str(body_type).lower() == "html" else "Text"
+    return {"contentType": content_type, "content": body}
+
+
 @mcp.tool
 def create_email_draft(
     account_id: str,
@@ -217,13 +255,17 @@ def create_email_draft(
     body: str,
     cc: str | list[str] | None = None,
     attachments: str | list[str] | None = None,
+    body_type: str = "html",
 ) -> dict[str, Any]:
-    """Create an email draft with file path(s) as attachments"""
+    """Create an email draft with file path(s) as attachments.
+
+    body_type controls formatting: "html" (default) or "text".
+    """
     to_list = [to] if isinstance(to, str) else to
 
     message = {
         "subject": subject,
-        "body": {"contentType": "Text", "content": body},
+        "body": _email_body(body, body_type),
         "toRecipients": [{"emailAddress": {"address": addr}} for addr in to_list],
     }
 
@@ -293,13 +335,17 @@ def send_email(
     body: str,
     cc: str | list[str] | None = None,
     attachments: str | list[str] | None = None,
+    body_type: str = "html",
 ) -> dict[str, str]:
-    """Send an email immediately with file path(s) as attachments"""
+    """Send an email immediately with file path(s) as attachments.
+
+    body_type controls formatting: "html" (default) or "text".
+    """
     to_list = [to] if isinstance(to, str) else to
 
     message = {
         "subject": subject,
-        "body": {"contentType": "Text", "content": body},
+        "body": _email_body(body, body_type),
         "toRecipients": [{"emailAddress": {"address": addr}} for addr in to_list],
     }
 
@@ -353,7 +399,7 @@ def send_email(
         to_list = [to] if isinstance(to, str) else to
         message = {
             "subject": subject,
-            "body": {"contentType": "Text", "content": body},
+            "body": _email_body(body, body_type),
             "toRecipients": [{"emailAddress": {"address": addr}} for addr in to_list],
         }
         if cc:
@@ -368,31 +414,41 @@ def send_email(
 
         message_id = result["id"]
 
-        for att in processed_attachments:
-            if att["size"] >= 3 * 1024 * 1024:
-                graph.upload_large_mail_attachment(
-                    message_id,
-                    att["name"],
-                    att["content_bytes"],
-                    account_id,
-                    att.get("content_type", "application/octet-stream"),
-                )
-            else:
-                small_att = {
-                    "@odata.type": "#microsoft.graph.fileAttachment",
-                    "name": att["name"],
-                    "contentBytes": base64.b64encode(att["content_bytes"]).decode(
-                        "utf-8"
-                    ),
-                }
-                graph.request(
-                    "POST",
-                    f"/me/messages/{message_id}/attachments",
-                    account_id,
-                    json=small_att,
-                )
+        # If any attachment upload or the send fails, delete the orphaned draft
+        # so a partial/attachment-less message is never left in the mailbox.
+        try:
+            for att in processed_attachments:
+                if att["size"] >= 3 * 1024 * 1024:
+                    graph.upload_large_mail_attachment(
+                        message_id,
+                        att["name"],
+                        att["content_bytes"],
+                        account_id,
+                        att.get("content_type", "application/octet-stream"),
+                    )
+                else:
+                    small_att = {
+                        "@odata.type": "#microsoft.graph.fileAttachment",
+                        "name": att["name"],
+                        "contentBytes": base64.b64encode(att["content_bytes"]).decode(
+                            "utf-8"
+                        ),
+                    }
+                    graph.request(
+                        "POST",
+                        f"/me/messages/{message_id}/attachments",
+                        account_id,
+                        json=small_att,
+                    )
 
-        graph.request("POST", f"/me/messages/{message_id}/send", account_id)
+            graph.request("POST", f"/me/messages/{message_id}/send", account_id)
+        except Exception:
+            try:
+                graph.request("DELETE", f"/me/messages/{message_id}", account_id)
+            except Exception:
+                pass
+            raise
+
         return {"status": "sent"}
     else:
         graph.request("POST", "/me/sendMail", account_id, json={"message": message})
@@ -469,20 +525,46 @@ def move_email(
 
 
 @mcp.tool
-def reply_to_email(account_id: str, email_id: str, body: str) -> dict[str, str]:
-    """Reply to an email (sender only)"""
+def reply_to_email(
+    account_id: str,
+    email_id: str,
+    body: str,
+    cc: str | list[str] | None = None,
+    body_type: str = "html",
+) -> dict[str, str]:
+    """Reply to an email (sender only).
+
+    Optionally cc additional recipients (max 5, valid email format). The
+    reply stays threaded. bcc is not supported. body_type: "html" (default)
+    or "text".
+    """
     endpoint = f"/me/messages/{email_id}/reply"
-    payload = {"message": {"body": {"contentType": "Text", "content": body}}}
-    graph.request("POST", endpoint, account_id, json=payload)
+    message: dict[str, Any] = {"body": _email_body(body, body_type)}
+    if cc:
+        message["ccRecipients"] = _build_cc_recipients(cc)
+    graph.request("POST", endpoint, account_id, json={"message": message})
     return {"status": "sent"}
 
 
 @mcp.tool
-def reply_all_email(account_id: str, email_id: str, body: str) -> dict[str, str]:
-    """Reply to all recipients of an email"""
+def reply_all_email(
+    account_id: str,
+    email_id: str,
+    body: str,
+    cc: str | list[str] | None = None,
+    body_type: str = "html",
+) -> dict[str, str]:
+    """Reply to all recipients of an email.
+
+    Optionally cc additional recipients (max 5, valid email format) on top
+    of the existing reply-all recipient set. The reply stays threaded. bcc
+    is not supported. body_type: "html" (default) or "text".
+    """
     endpoint = f"/me/messages/{email_id}/replyAll"
-    payload = {"message": {"body": {"contentType": "Text", "content": body}}}
-    graph.request("POST", endpoint, account_id, json=payload)
+    message: dict[str, Any] = {"body": _email_body(body, body_type)}
+    if cc:
+        message["ccRecipients"] = _build_cc_recipients(cc)
+    graph.request("POST", endpoint, account_id, json={"message": message})
     return {"status": "sent"}
 
 
