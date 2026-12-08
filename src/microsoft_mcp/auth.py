@@ -185,28 +185,37 @@ def get_token(account_id: str | None = None) -> str:
     account = None
 
     if account_id:
+        # Accept either the MSAL home_account_id or the mailbox address
+        # (callers kept passing the address; a miss used to fall into a
+        # blocking device-code flow whose code nobody could see -> 120s+ hang).
+        wanted = account_id.strip().lower()
         account = next(
-            (a for a in accounts if a["home_account_id"] == account_id), None
+            (
+                a
+                for a in accounts
+                if a["home_account_id"].lower() == wanted
+                or (a.get("username") or "").lower() == wanted
+            ),
+            None,
         )
+        if account is None:
+            known = ", ".join(a.get("username", "?") for a in accounts) or "none"
+            raise Exception(
+                f"Unknown account '{account_id}'. Signed-in accounts: {known}. "
+                "Use list_accounts, or authenticate_account to add one."
+            )
     elif accounts:
         account = accounts[0]
 
-    result = app.acquire_token_silent(SCOPES, account=account)
+    result = app.acquire_token_silent(SCOPES, account=account) if account else None
 
     if not result:
-        flow = app.initiate_device_flow(scopes=SCOPES)
-        if "user_code" not in flow:
-            raise Exception(
-                f"Failed to get device code: {flow.get('error_description', 'Unknown error')}"
-            )
-        verification_uri = flow.get(
-            "verification_uri",
-            flow.get("verification_url", "https://microsoft.com/devicelogin"),
+        # Never start a device-code flow from inside a tool call: on the MCP
+        # stdio transport the code is invisible and the call blocks for ~15 min.
+        raise Exception(
+            "Sign-in needed for this account (token missing or revoked). "
+            "Run authenticate_account, enter the code, then complete_authentication."
         )
-        print(
-            f"\nTo authenticate:\n1. Visit {verification_uri}\n2. Enter code: {flow['user_code']}"
-        )
-        result = app.acquire_token_by_device_flow(flow)
 
     if "error" in result:
         raise Exception(
